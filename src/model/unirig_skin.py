@@ -7,7 +7,40 @@ from typing import Dict, List
 from transformers import AutoModelForCausalLM, AutoConfig
 import math
 import torch_scatter
-from flash_attn.modules.mha import MHA
+try:
+    from flash_attn.modules.mha import MHA
+except ImportError:
+    class MHA(nn.Module):
+        """SDPA fallback matching flash_attn MHA checkpoint keys for GPUs without flash_attn (e.g. T4 sm_75)."""
+        def __init__(self, embed_dim: int, num_heads: int, cross_attn: bool = False, bias: bool = True, dropout: float = 0.0):
+            super().__init__()
+            assert embed_dim % num_heads == 0
+            self.embed_dim = embed_dim
+            self.num_heads = num_heads
+            self.head_dim = embed_dim // num_heads
+            self.cross_attn = cross_attn
+            self.dropout = dropout
+            if not cross_attn:
+                self.Wqkv = nn.Linear(embed_dim, embed_dim * 3, bias=bias)
+            else:
+                self.Wq = nn.Linear(embed_dim, embed_dim, bias=bias)
+                self.Wkv = nn.Linear(embed_dim, embed_dim * 2, bias=bias)
+            self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
+
+        def forward(self, x: Tensor, x_kv: Tensor = None) -> Tensor:
+            B, N, C = x.shape
+            if self.cross_attn:
+                assert x_kv is not None
+                M = x_kv.shape[1]
+                q = self.Wq(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+                kv = self.Wkv(x_kv).view(B, M, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+                k, v = kv[0], kv[1]
+            else:
+                qkv = self.Wqkv(x).view(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+                q, k, v = qkv[0], qkv[1], qkv[2]
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0)
+            out = out.transpose(1, 2).contiguous().view(B, N, C)
+            return self.out_proj(out)
 
 from .spec import ModelSpec, ModelInput
 from .parse_encoder import MAP_MESH_ENCODER, get_mesh_encoder
@@ -426,7 +459,8 @@ class UniRigSkin(ModelSpec):
                 input_features = attn_weight[i, :, :num_bones[i], :].reshape(-1, attn_weight.shape[-1])
                 
                 if self.training:
-                    with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                    amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+                    with torch.autocast(device_type='cuda', dtype=amp_dtype):
                         pred = self.skinweight_pred(input_features).reshape(cur_N, num_bones[i])
                         skin_pred[i, :, :num_bones[i]] = F.softmax(pred)
                 else:

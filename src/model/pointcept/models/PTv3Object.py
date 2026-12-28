@@ -86,6 +86,9 @@ class SerializedAttention(PointModule):
         self.upcast_attention = upcast_attention
         self.upcast_softmax = upcast_softmax
         self.enable_rpe = enable_rpe
+        # Auto-disable Flash Attention when unavailable or on Turing/older GPUs (e.g. T4 sm_75).
+        if enable_flash and (flash_attn is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8):
+            enable_flash = False
         self.enable_flash = enable_flash
         self.enable_qknorm = enable_qknorm
         if enable_qknorm:
